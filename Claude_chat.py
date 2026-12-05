@@ -1,8 +1,18 @@
-import sys
+import argparse
+from pathlib import Path
 import time
 from playwright.sync_api import sync_playwright
 
 CDP_PORT = 9222
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Open or create a Claude chat and optionally inject context.")
+    parser.add_argument("chat_name", nargs="+", help="Name/topic of the chat, e.g. accelerators")
+    parser.add_argument("--context-file", type=Path, default=None, help="Optional handoff .txt/.md file to paste")
+    args = parser.parse_args()
+    return " ".join(args.chat_name).strip(), args.context_file
+
 
 def ensure_sidebar_visible(page):
     """Expand the sidebar if it is currently collapsed."""
@@ -16,12 +26,12 @@ def ensure_sidebar_visible(page):
     except Exception:
         pass
 
+
 def find_existing_chat(page, chat_name: str) -> bool:
     """Search sidebar chat links for an existing chat matching chat_name and open it."""
     ensure_sidebar_visible(page)
     target = chat_name.strip().lower()
 
-    # Scroll sidebar slightly if needed to load visible recent chats
     links = page.locator('a[href*="/chat/"]')
     count = links.count()
     for i in range(count):
@@ -40,9 +50,17 @@ def find_existing_chat(page, chat_name: str) -> bool:
             continue
     return False
 
+
+def send_prompt(page, text: str):
+    editor = page.locator('div.ProseMirror[contenteditable="true"]').first
+    editor.wait_for(timeout=15000)
+    editor.click()
+    page.keyboard.insert_text(text)
+    page.keyboard.press("Enter")
+
+
 def rename_current_chat(page, chat_name: str) -> bool:
     """Rename the active chat via header dropdown or sidebar row menu."""
-    # Method 1: Click chat title in top header bar
     title_btn = page.locator('header button, [data-testid="chat-title-button"]').first
     try:
         if title_btn.is_visible(timeout=2000):
@@ -59,7 +77,6 @@ def rename_current_chat(page, chat_name: str) -> bool:
     except Exception:
         pass
 
-    # Method 2: Hover active chat link in sidebar and click its options button
     try:
         if "/chat/" in page.url:
             ensure_sidebar_visible(page)
@@ -81,12 +98,12 @@ def rename_current_chat(page, chat_name: str) -> bool:
 
     return False
 
-def main():
-    if len(sys.argv) < 2:
-        print("Usage: python claude_chat.py <chat_name>")
-        sys.exit(1)
 
-    chat_name = " ".join(sys.argv[1:]).strip()
+def main():
+    chat_name, context_file = parse_args()
+    context_text = ""
+    if context_file and context_file.exists():
+        context_text = context_file.read_text(encoding="utf-8").strip()
 
     with sync_playwright() as p:
         browser = p.chromium.connect_over_cdp(f"http://localhost:{CDP_PORT}")
@@ -103,17 +120,21 @@ def main():
         # 1. Enter existing chat if already present
         if find_existing_chat(page, chat_name):
             print(f"Entered existing chat: '{chat_name}'")
+            if context_text:
+                send_prompt(page, f"Continuing '{chat_name}'. Handoff context:\n\n{context_text}")
+                time.sleep(1.5)
             return
 
         # 2. Otherwise start a new chat and initialize the thread
         if "/new" not in page.url:
             page.goto("https://claude.ai/new", wait_until="domcontentloaded")
 
-        editor = page.locator('div.ProseMirror[contenteditable="true"]').first
-        editor.wait_for(timeout=15000)
-
-        editor.fill(f"Session topic: {chat_name}. Ready.")
-        editor.press("Enter")
+        init_msg = (
+            f"Session topic: {chat_name}. Handoff context:\n\n{context_text}"
+            if context_text
+            else f"Session topic: {chat_name}. Ready."
+        )
+        send_prompt(page, init_msg)
 
         page.wait_for_url("**/chat/**", timeout=20000)
         time.sleep(2.5)
@@ -123,6 +144,7 @@ def main():
             print(f"Created and named new chat: '{chat_name}'")
         else:
             print(f"Created new chat for '{chat_name}' (could not auto-rename).")
+
 
 if __name__ == "__main__":
     main()
